@@ -73,7 +73,7 @@ class Translate(QRunnable):
                 self.img1 = cv2.imread(r"{}".format(x))
                 self.image = cv2.cvtColor(self.img1, cv2.COLOR_BGR2RGB)
                 gotten_text = self.LocateText(self.image)
-                # pprint(gotten_text)
+                pprint(gotten_text)
                 self.cnt += self.portions
                 self.signals.progress.emit(self.cnt)
 
@@ -81,7 +81,7 @@ class Translate(QRunnable):
                 self.cnt += self.portions
                 self.signals.progress.emit(self.cnt)
                 finalTextcopy = finalText.copy()
-                # pprint(finalText)
+                pprint(finalText)
 
                 if self.source == None and finalText != {}:
                     for y in list(finalText.values()):
@@ -92,7 +92,7 @@ class Translate(QRunnable):
                 newList = self.manga.translate(finalText, self.name, self.source, gotten_text)
                 self.cnt += self.portions
                 self.signals.progress.emit(self.cnt)
-                # pprint(newList)
+                pprint(newList)
                 addNewLine1 = self.manga.addNewLine(x, newList, gotten_text, cv2.FONT_HERSHEY_DUPLEX, fontSize, thickness)
                 
 

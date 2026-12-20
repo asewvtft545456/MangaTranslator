@@ -48,7 +48,7 @@ class SingleTranslate(QRunnable):
             bound2 = combine_rectangles(bound1, self.range)
             return bound2
         elif self.shouldCombO and not(self.shouldCombN):
-            overlap1 = rectanglesCO(bound2, "o")
+            overlap1 = rectanglesCO(myDict, "o")
             overlap2 = combine_overlapping_rectangles(overlap1)
             return overlap2
         else:

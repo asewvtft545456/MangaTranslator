@@ -1,17 +1,16 @@
-from PyQt5.QtGui import QPixmap
 from PyQt5.QtCore import QRunnable, pyqtSignal, QObject, QRectF, QPointF
-import numpy as np
-from TranslateManga import Translate
 import cv2
-from pprint import pprint
+import json
+import math
+import os
+import tempfile
+import langid
+import numpy as np
 from deep_translator import MyMemoryTranslator
 import deepl
-import langid
-from FileHandling import FileHandler
 from Configer import Settings
 from loguru import logger
 from PIL import Image
-import ast
 from Translation import MangaBag
 try:
     import translators.server as ts
@@ -22,6 +21,7 @@ class Worker(QObject):
     result = pyqtSignal(object)
     finished = pyqtSignal()
     progress = pyqtSignal(int)
+    error = pyqtSignal(str)
 
 class ManualTranslation(QRunnable):
     def __init__(self, dictionary, mocr, translator, language, width, height, retranslate=False):
@@ -34,214 +34,172 @@ class ManualTranslation(QRunnable):
         self.source = None if language == "auto" else language
         self.dictionary = {}
         self.signals = Worker()
-        self.portions = (100)/3
-        self.cnt = 0
-        self.handling = FileHandler()
         self.setting = Settings()
         self.retrans = retranslate
         self.scaleDict = {}
         self.cohere = MangaBag()
 
-    def scaleRect(self, img1, width, height, scalelist):
-        scaleDict = scalelist[:]
-        imageToPredict = cv2.imread(img1, 3)
-        targetSizeX = width
-        targetSizeY = height
-        y_ = imageToPredict.shape[0]
-        x_ = imageToPredict.shape[1]
-
-        x_scale = targetSizeX / x_
-        y_scale = targetSizeY / y_
-        img = cv2.resize(imageToPredict, (targetSizeX, targetSizeY))
-        img = np.array(img)
-
-        for index, value in enumerate(scaleDict):
-            x, y, w, h = value.getRect()
-            (origLeft, origTop, origRight, origBottom) = (x, y, x+w, y+h)
-
-            x = int(np.round(origLeft * x_scale))
-            y = int(np.round(origTop * y_scale))
-            xmax = int(np.round(origRight * x_scale))
-            ymax = int(np.round(origBottom * y_scale))
-            scaleDict[index] = (x, y, xmax, ymax)
-        return scaleDict
-        
-    def crop(self, formatted):
-        formattedDict = formatted.copy()
+    def crop(self, formatted, temp_dir):
         newDict = {}
         num = 0
-        page = 0
-        for img in formattedDict:
-            newList = []
-            pix = QPixmap(img)
-            canvas = pix.scaled(self.width, self.height)
-            name1 = f"Translated\\manaul{page}.jpg"
-            canvas.save(name1)
-            formattedDict[img] = self.scaleRect(name1, pix.width(), pix.height(), formattedDict[img])
-            self.dictionary[img] = name1
-            newDict[name1] = newList
-            page += 1
+        self.scaleDict = {}
+        self.dictionary = {}
 
-        self.scaleDict = formattedDict.copy()
-        for key in self.scaleDict:
-            newList = self.scaleDict[key][:]
-            for index, value in enumerate(newList):
-                x1, y1, x2, y2 = value
-                newList[index] = QRectF(QPointF(x1, y1), QPointF(x2, y2))
-            self.scaleDict[key] = newList
+        if self.width <= 0 or self.height <= 0:
+            raise ValueError("The image canvas has invalid dimensions.")
 
-        for imx in formattedDict:
-            for x in formattedDict[imx]:
-                try:
-                    name = f"cropText\\manualRect{num}.jpg"
-                    image = cv2.imread(imx)
-                    x1, y1, x2, y2 = x
-                    crop = image[y1:y2, x1:x2]
-                    cv2.imwrite(name, crop)
-                except:
+        for img, rectangles in formatted.items():
+            image = cv2.imread(img, cv2.IMREAD_COLOR)
+            if image is None:
+                raise OSError(f"Could not read image: {img}")
+
+            image_height, image_width = image.shape[:2]
+            scale_x = image_width / self.width
+            scale_y = image_height / self.height
+            page_rectangles = []
+            newDict[img] = []
+            self.dictionary[img] = img
+
+            for rectangle in rectangles:
+                x, y, rect_width, rect_height = rectangle.getRect()
+                x1 = max(0, min(image_width, math.floor(x * scale_x)))
+                y1 = max(0, min(image_height, math.floor(y * scale_y)))
+                x2 = max(0, min(image_width, math.ceil((x + rect_width) * scale_x)))
+                y2 = max(0, min(image_height, math.ceil((y + rect_height) * scale_y)))
+                page_rectangle = QRectF(QPointF(x1, y1), QPointF(x2, y2))
+                page_rectangle.shape = getattr(rectangle, "shape", "rectangle")
+                page_rectangles.append(page_rectangle)
+
+                if x2 <= x1 or y2 <= y1:
+                    logger.warning("Skipping empty manual selection on {}", img)
+                    newDict[img].append(None)
                     continue
-                newDict[self.dictionary[imx]].append(name)
+
+                crop = image[y1:y2, x1:x2]
+                if getattr(rectangle, "shape", "rectangle") == "ellipse":
+                    mask = np.zeros(crop.shape[:2], dtype=np.uint8)
+                    center = (crop.shape[1] // 2, crop.shape[0] // 2)
+                    axes = (max(1, crop.shape[1] // 2), max(1, crop.shape[0] // 2))
+                    cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1)
+                    masked_crop = np.full_like(crop, 255)
+                    cv2.copyTo(crop, mask, masked_crop)
+                    crop = masked_crop
+
+                crop_path = os.path.join(temp_dir, f"manualRect{num}.jpg")
+                if not cv2.imwrite(crop_path, crop):
+                    raise OSError(f"Could not write OCR crop: {crop_path}")
+                newDict[img].append(crop_path)
                 num += 1
+
+            self.scaleDict[img] = page_rectangles
 
         return newDict
     
     def get_text(self, mocr, diction):
         dict1 = {}
-        for x in diction:
-            list1 = []
-            for y in diction[x]:
+        for page, crops in diction.items():
+            texts = []
+            for crop_path in crops:
+                if crop_path is None:
+                    texts.append("")
+                    continue
                 try:
-                    img = Image.open(y)
-                    text = mocr(img)
-                    list1.append(text)
-                except:
-                    text = " "
-                    list1.append(text)
-                    # logger.exception("Failed OCR!")
-                    logger.info(f"{x} -> {y}")
-            dict1[x] = list1
+                    with Image.open(crop_path) as image:
+                        text = mocr(image)
+                    texts.append(text.strip() if text else "")
+                except Exception:
+                    logger.exception("Manual OCR failed for {}", crop_path)
+                    texts.append("")
+            dict1[page] = texts
         return dict1
 
     
     def translate(self, original, name, langauge):
         newDict = {}
-        if original == {}:
-            return {}
-        source = langauge
-        # print(source)
-        if name == "DeepL":
-            for key in original:
-                h = []
-                for jap in original[key]:
-                    t = deepl.translate(source_language="JA", target_language="EN", text=jap)
-                    h.append(t)
-                newDict[key] = h
-                if self.retrans:
-                    self.cnt += self.portions
-                    self.signals.progress.emit(self.cnt)
-        elif name == "MyMemory":
-            for key in original:
-                h = []
-                for jap in original[key]:
-                    t = MyMemoryTranslator(source="ja", target='en').translate(jap)
-                    h.append(t)
-                newDict[key] = h
-                if self.retrans:
-                    self.cnt += self.portions
-                    self.signals.progress.emit(self.cnt)
-        elif name == "Google":
-            for key in original:
-                h = []
-                for jap in original[key]:
-                    t = str(ts.google(jap))
-                    h.append(t)
-                newDict[key] = h
-                if self.retrans:
-                    self.cnt += self.portions
-                    self.signals.progress.emit(self.cnt)
-        elif name == "Bing":
-            for key in original:
-                h = []
-                for jap in original[key]:
-                    t = str(ts.bing(jap))
-                    h.append(t)
-                newDict[key] = h
-                if self.retrans:
-                    self.cnt += self.portions
-                    self.signals.progress.emit(self.cnt)
-        elif name == "Youdao":
-            for key in original:
-                h = []
-                for jap in original[key]:
-                    t = str(ts.youdao(jap))
-                    h.append(t)
-                newDict[key] = h
-                if self.retrans:
-                    self.cnt += self.portions
-                    self.signals.progress.emit(self.cnt)
-        elif name == "Cohere":
-            for key in original:
-                newDict[key] = self.manaul_cohere(original[key])
-            if self.retrans:
-                    self.cnt += self.portions
-                    self.signals.progress.emit(self.cnt)
+        if name not in {"DeepL", "MyMemory", "Google", "Bing", "Youdao", "Cohere"}:
+            raise ValueError(f"Unsupported translation provider: {name}")
+
+        pages = list(original.items())
+        for page_index, (key, texts) in enumerate(pages):
+            translated = [""] * len(texts)
+            valid_texts = [
+                (index, str(text).strip())
+                for index, text in enumerate(texts)
+                if text is not None and str(text).strip()
+            ]
+            lines = [text for _, text in valid_texts]
+
+            if name == "Cohere":
+                translated_lines = self.manual_cohere(lines)
+            elif name == "DeepL":
+                translated_lines = [
+                    deepl.translate(source_language="JA", target_language="EN", text=text)
+                    for text in lines
+                ]
+            elif name == "MyMemory":
+                translated_lines = [
+                    MyMemoryTranslator(source="ja", target="en").translate(text)
+                    for text in lines
+                ]
+            elif name == "Google":
+                translated_lines = [str(ts.google(text)) for text in lines]
+            elif name == "Bing":
+                translated_lines = [str(ts.bing(text)) for text in lines]
+            else:
+                translated_lines = [str(ts.youdao(text)) for text in lines]
+
+            if len(translated_lines) != len(valid_texts):
+                raise RuntimeError(f"{name} returned an unexpected number of translations.")
+            for (index, _), translated_text in zip(valid_texts, translated_lines):
+                translated[index] = str(translated_text)
+
+            newDict[key] = translated
+            if self.retrans and pages:
+                self.signals.progress.emit(int(100 * (page_index + 1) / len(pages)))
         return newDict
     
-    def manaul_cohere(self, need_translate):
-        
-        counter = 1
-        japanese_text = {}
-        for jap in need_translate:
-            japanese_text[f'image{counter}'] = jap
-            counter += 1
+    def manual_cohere(self, need_translate):
+        if not need_translate:
+            return []
 
+        japanese_text = {
+            f"image{index}": text for index, text in enumerate(need_translate)
+        }
         translation_request = f"""
-                    translate the following japanese text, extracted from a manga, with as much context as you can gather from the other japanese text
-                    and from any other context you can gather.
-                    Return in the format you received with the english translation:
-                    {japanese_text}
-                    DO NOT ADD ANY ELSE. ONLY RETURN THE FORMAT I ASKED YOU TO.
-                    MAKE SURE THE NUMBER OF LINES OF YOUR OUTPUT IS EQUAL TO THE INPUT I GIVE YOU.
-                    Make sure the output is in the correct syntax so it can be converted to a dictionary using ast.literal_eval().
-                    Make sure it won't cause a keyError. I want the key of the return dictionalry to have double quotes in stead of single quotes.
-                    """
-
+Translate these Japanese manga text regions into English, using the other regions as context.
+Return only a JSON object with the same keys and one translated string per key:
+{json.dumps(japanese_text, ensure_ascii=False)}
+"""
         result = self.cohere.call_cohere(translation_request)
+        response = result.strip()
+        if response.startswith("```"):
+            response = response.strip("`")
+            if response.startswith("json"):
+                response = response[4:].strip()
+
         try:
-            final = ast.literal_eval(result)
-            # print(final)
-        except SyntaxError:
-            logger.error("SYNTAX ERROR!!!")
+            final = json.loads(response)
+        except (json.JSONDecodeError, TypeError):
+            logger.warning("Cohere returned invalid JSON; translating manual regions individually.")
             final = {}
-            for key in japanese_text:
-                context = f"""
-                Use the following extracted from a manga as context to translate a sentence.
-                context:
-                japanese text :{japanese_text}\n
-                Sentence to translate: {japanese_text[key]}
-                RETURN only the translated sentence nothing else.
-                """
-                final[key] = self.call_cohere(context)
 
+        if not isinstance(final, dict):
+            logger.warning("Cohere returned a non-object; translating manual regions individually.")
+            final = {}
 
-        if len(final) < len(japanese_text):
-            logger.error("KEY ERROR!!!")
-            for jt in japanese_text:
-                if jt not in final:
-                    fix_key = f"""
-                    Translate the following line to english.
-                    sentence to translate: {japanese_text[jt]}
-                    use the text below as context to help you translate:
-                    {final}
-                    Return only the translated sentence. nothing else
-                    """
-                    final[jt] = self.call_cohere(fix_key)
-
-                    
-        array = []
-        for key, value in final.items():
-            array.append(value)
-        return array
+        translations = []
+        for key, text in japanese_text.items():
+            translated_text = final.get(key)
+            if not isinstance(translated_text, str) or not translated_text.strip():
+                translated_text = self.cohere.call_cohere(
+                    f"Translate this Japanese manga text into English. "
+                    f"Return only the translation:\n{text}"
+                )
+            translated_text = translated_text.strip()
+            if not translated_text:
+                raise RuntimeError(f"Cohere returned an empty translation for {key}.")
+            translations.append(translated_text)
+        return translations
         
 
 
@@ -258,45 +216,48 @@ class ManualTranslation(QRunnable):
             listDict[x] = newDict
         return listDict
     
-    @logger.catch
     def run(self):
-        if self.retrans:
-            # pprint(self.manualRect)
-            if self.source == None and self.manualRect != {}:
-                for x in list(self.manualRect.values()):
-                    if x != []:
-                        self.source = langid.classify(x[0])[0]
-                        break
-            translated = self.translate(self.manualRect, self.translator, self.source)
-            # pprint(translated)
-            self.signals.result.emit(translated)
-            self.signals.finished.emit()
-        else:
-            try:
-                cropText = self.crop(self.manualRect)
-                self.cnt += self.portions
-                self.signals.progress.emit(self.cnt)
-
-                # pprint(self.dictionary)
-                pprint(cropText)
-                japanese = self.get_text(self.mocr, cropText)
-                self.cnt += self.portions
-                self.signals.progress.emit(self.cnt)
-
-                pprint(japanese)
-                if self.source == None and japanese != {}:
-                    for x in list(japanese.values()):
-                        if x != []:
-                            self.source = langid.classify(x[0])[0]
+        try:
+            if self.retrans:
+                if self.source is None:
+                    for texts in self.manualRect.values():
+                        detected = next((text.strip() for text in texts if text and text.strip()), None)
+                        if detected:
+                            self.source = langid.classify(detected)[0]
                             break
+                translated = self.translate(self.manualRect, self.translator, self.source)
+                self.signals.result.emit(translated)
+                return
+
+            if not any(self.manualRect.values()):
+                raise ValueError("Draw at least one selection around text before translating.")
+
+            os.makedirs(self.setting.cropText, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                prefix="manual_", dir=self.setting.cropText
+            ) as temp_dir:
+                crop_text = self.crop(self.manualRect, temp_dir)
+                self.signals.progress.emit(33)
+                japanese = self.get_text(self.mocr, crop_text)
+                self.signals.progress.emit(66)
+
+                if not any(text.strip() for texts in japanese.values() for text in texts):
+                    raise ValueError("No text was recognized in the selected regions.")
+
+                if self.source is None:
+                    for texts in japanese.values():
+                        detected = next((text.strip() for text in texts if text and text.strip()), None)
+                        if detected:
+                            self.source = langid.classify(detected)[0]
+                            break
+
                 translated = self.translate(japanese, self.translator, self.source)
-                pprint(translated)
-            except:
-                self.signals.result.emit("ERROR")
-                self.signals.finished.emit()
-            else:
-                self.cnt += self.portions
-                self.signals.progress.emit(self.cnt)
-                self.handling.deleteFiles(self.setting.cropText)
-                self.signals.result.emit((self.dictionary, translated, japanese, self.scaleDict))
-                self.signals.finished.emit()
+                self.signals.progress.emit(100)
+                self.signals.result.emit(
+                    (self.dictionary, translated, japanese, self.scaleDict)
+                )
+        except Exception as error:
+            logger.exception("Manual translation failed")
+            self.signals.error.emit(str(error))
+        finally:
+            self.signals.finished.emit()

@@ -16,7 +16,7 @@ from Configer import Settings
 from settingsGUI import Ui_Form
 from manga_ocr import MangaOcr
 from IndividualPage import SingleTranslate
-from PyQt5.QtGui import QPixmap, QColor, QTextOption, QFont, QPen
+from PyQt5.QtGui import QPixmap, QColor, QFont, QPen
 from loguru import logger
 from ManualTranslation import ManualTranslation
 from loguru import logger
@@ -48,10 +48,8 @@ class interact(QtWidgets.QMainWindow, Ui_MainWindow):
         self.bar.setVisible(False)
         self.bar.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.fontsize.setMaximum(15)
-        # self.translator = "Cohere"
-        self.translator = "DeepL"
-        # self.translateOptions.setCurrentIndex(5)
-        self.translateOptions.setCurrentIndex(2)
+        self.translator = "Cohere"
+        self.translateOptions.setCurrentIndex(5)
         self.range = 0
         self.combineN = False
         self.rangeSlider.setEnabled(False)
@@ -99,6 +97,25 @@ class interact(QtWidgets.QMainWindow, Ui_MainWindow):
         self.Form.setMinimumSize(QtCore.QSize(720, 415))
         self.im = Image(self.imageWidget)
         self.im.setScaledContents(True)
+        self.selectionShapeGroup = QtWidgets.QButtonGroup(self.editRect)
+        self.selectionShapeGroup.setExclusive(True)
+        self.rectangleButton = QtWidgets.QPushButton("Rectangle", self.editRect)
+        self.ellipseButton = QtWidgets.QPushButton("Ellipse", self.editRect)
+        selection_button_style = (
+            "QPushButton { background-color: #040f13; border-radius: 4px; padding: 2px; }"
+            "QPushButton:checked { border: 1px solid rgb(170, 0, 255); }"
+            "QPushButton:hover:!pressed { border: 1px solid rgb(170, 0, 255); }"
+        )
+        for button, width in (
+            (self.rectangleButton, 72),
+            (self.ellipseButton, 62),
+        ):
+            button.setCheckable(True)
+            button.setFixedSize(width, 24)
+            button.setStyleSheet(selection_button_style)
+            self.selectionShapeGroup.addButton(button)
+            self.horizontalLayout_7.addWidget(button)
+        self.rectangleButton.setChecked(True)
         self.on1 = False
         self.on2 = False
         self.on3 = False
@@ -110,7 +127,8 @@ class interact(QtWidgets.QMainWindow, Ui_MainWindow):
         self.translate.setMinimumSize(QtCore.QSize(130, 40))
         self.upload.setMinimumSize(QtCore.QSize(130, 40))
         self.saveButton.setMinimumSize(QtCore.QSize(130, 40))
-        self.editRect.setMinimumSize(QtCore.QSize(250, 45))
+        self.editRect.setMinimumSize(QtCore.QSize(260, 30))
+        self.editRect.setMaximumSize(QtCore.QSize(260, 30))
         self.ui.saveSet.setMinimumSize(QtCore.QSize(100, 30))
         self.ui.label_4.setText("Twitter")
         self.header.setMinimumSize(QtCore.QSize(0, 100))
@@ -149,6 +167,12 @@ class interact(QtWidgets.QMainWindow, Ui_MainWindow):
         self.undoButton.clicked.connect(self.undo)
         self.redoButton.clicked.connect(self.redo)
         self.eraseButton.clicked.connect(self.startErase)
+        self.rectangleButton.clicked.connect(
+            lambda: self.chooseSelectionShape("rectangle")
+        )
+        self.ellipseButton.clicked.connect(
+            lambda: self.chooseSelectionShape("ellipse")
+        )
         self.menu.clicked.connect(self.showMenu)
         self.languages.currentTextChanged.connect(self.langOption)
         
@@ -426,6 +450,10 @@ class interact(QtWidgets.QMainWindow, Ui_MainWindow):
                                             "\n"
                                             "")
 
+    def chooseSelectionShape(self, shape):
+        self.im.selectionShape = shape.lower()
+        self.im.update()
+
     def choosenTranslator(self, i):
         self.translator = i
     
@@ -537,7 +565,7 @@ class interact(QtWidgets.QMainWindow, Ui_MainWindow):
             None,
             "QFileDialog.getOpenFileNames()",
             "",
-            "Image files (*.jpg *.png *.jpeg *.jfif)"
+            "Image files (*.jpg *.png *.jpeg *.jfif *.webp)"
         )
         if filenames != []:
             if self.files != [] and self.isClicked:
@@ -591,15 +619,14 @@ class interact(QtWidgets.QMainWindow, Ui_MainWindow):
                     qp = QtGui.QPainter(pix)
                     qp.setPen(QPen(self.im.color[self.im.textColor], 2, Qt.SolidLine))
                     qp.drawPixmap(pix.rect(), pix)
-                    if self.im.rect:
-                        qp.drawRects(self.im.scaledDict[img])
                     for index, words in enumerate(self.im.translated[self.im.connectDict[img]]):
+                        region = self.im.scaledDict[img][index]
                         if self.im.bg != "None":
-                            qp.fillRect(self.im.scaledDict[img][index], self.im.color[self.im.bg])
-                        qp.setFont(QFont("Comic Sans MS",self.im.fontNum * 2))
-                        option = QTextOption()
-                        option.setAlignment(Qt.AlignHCenter | Qt.AlignVCenter)
-                        qp.drawText(self.im.scaledDict[img][index], words, option)
+                            self.im.drawRegion(qp, region, self.im.color[self.im.bg])
+                        self.im.drawTranslatedText(qp, region, words)
+                    if self.im.rect:
+                        for region in self.im.scaledDict[img]:
+                            self.im.drawRegion(qp, region, outline=True)
                     imName = f"Translated\Truetrans{nums}.jpg"
                     imgDirectory.append(imName)
                     pix.save(imName)
@@ -703,7 +730,13 @@ class interact(QtWidgets.QMainWindow, Ui_MainWindow):
     
     def manualRetranslate(self, e):
         self.im.translated = e
+        self.im.update()
         print("THREAD COMPLETE!")
+
+    def showManualTranslationError(self, message):
+        QtWidgets.QMessageBox.warning(
+            self, "Manual translation failed", message
+        )
     
     def translatingCurrentPage(self, progress):
         self.bar.setFormat(progress)
@@ -731,12 +764,14 @@ class interact(QtWidgets.QMainWindow, Ui_MainWindow):
             # print(self.im.pages)
             self.worker = ManualTranslation(self.im.pages, self.ocr, self.translator, self.originalLang, self.im.width(), self.im.height())
             self.worker.signals.result.connect(self.manualAfterThread)
+            self.worker.signals.error.connect(self.showManualTranslationError)
             self.worker.signals.finished.connect(self.hideProgress)
             self.worker.signals.progress.connect(self.changeProgress)
             self.thread.start(self.worker)
         elif self.im.flag and self.im.connectDict != {} and self.im.translated != {}:
             self.worker = ManualTranslation(self.im.japanese, self.ocr, self.translator, self.originalLang, self.im.width(), self.im.height(), True)
             self.worker.signals.result.connect(self.manualRetranslate)
+            self.worker.signals.error.connect(self.showManualTranslationError)
             self.worker.signals.finished.connect(self.hideProgress)
             self.worker.signals.progress.connect(self.changeProgress)
             self.thread.start(self.worker)
